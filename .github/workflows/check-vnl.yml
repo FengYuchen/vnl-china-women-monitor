@@ -1,0 +1,180 @@
+name: Check China Women's VNL schedule
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+concurrency:
+  group: vnl-china-women-monitor
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check official schedule and notify
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          python - <<'PY'
+          import html
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          MATCHES = [
+              (26658, "2026-07-22", "16:00"),
+              (26659, "2026-07-22", "19:30"),
+              (26660, "2026-07-23", "16:00"),
+              (26661, "2026-07-23", "19:30"),
+          ]
+
+          BASE_URL = (
+              "https://en.volleyballworld.com/volleyball/competitions/"
+              "volleyball-nations-league/schedule/{}/"
+          )
+          TITLE_PREFIX = "🏐 中国女排澳门 VNL 比赛时间已公布"
+          WORKFLOW_FILE = "check-vnl.yml"
+
+          token = os.environ["GH_TOKEN"]
+          repository = os.environ["REPOSITORY"]
+          owner = os.environ["OWNER"]
+
+          def request(url, method="GET", payload=None, authenticated=False):
+              headers = {
+                  "User-Agent": "Mozilla/5.0 VNL-China-Women-Monitor/1.0",
+                  "Accept-Language": "en-US,en;q=0.9",
+              }
+              if authenticated:
+                  headers.update({
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  })
+              data = None
+              if payload is not None:
+                  data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(
+                  url, data=data, headers=headers, method=method
+              )
+              with urllib.request.urlopen(req, timeout=25) as response:
+                  return response.read().decode("utf-8", "replace")
+
+          def extract_teams(page):
+              pattern = re.compile(
+                  r'alt=["\']Volleyball\s+team\s+(.+?)\s+flag["\']',
+                  re.IGNORECASE,
+              )
+              teams = []
+              seen = set()
+              for raw in pattern.findall(page):
+                  team = " ".join(html.unescape(raw).split()).strip()
+                  key = team.casefold()
+                  if not team or key == "tbd" or key in seen:
+                      continue
+                  seen.add(key)
+                  teams.append(team)
+              return teams
+
+          def is_china(team):
+              value = " ".join(team.split()).casefold()
+              return value in {
+                  "china",
+                  "china pr",
+                  "people's republic of china",
+                  "people’s republic of china",
+                  "chn",
+              } or value.startswith("china ")
+
+          def issue_already_exists():
+              url = f"https://api.github.com/repos/{repository}/issues?state=all&per_page=100"
+              issues = json.loads(request(url, authenticated=True))
+              return any(
+                  item.get("title", "").startswith(TITLE_PREFIX)
+                  for item in issues
+                  if "pull_request" not in item
+              )
+
+          def create_issue(match_id, date, local_time, teams, match_url):
+              opponent = next((team for team in teams if not is_china(team)), "对手尚未公布")
+              pairing = " vs ".join(teams) if len(teams) >= 2 else f"中国 vs {opponent}"
+              title = f"{TITLE_PREFIX}：{date} {local_time}"
+              body = f"""@{owner}
+
+          中国女排在 **2026 VNL 女排总决赛（澳门）** 的具体比赛时间已经出现在官方赛程中：
+
+          - **日期：** {date}
+          - **澳门/北京时间：** {local_time}（UTC+8）
+          - **对阵：** {pairing}
+          - **官方比赛页面：** {match_url}
+          - **官方比赛编号：** {match_id}
+
+          监控已完成，并将尝试自动停止。
+          """
+              url = f"https://api.github.com/repos/{repository}/issues"
+              result = json.loads(request(
+                  url,
+                  method="POST",
+                  payload={
+                      "title": title,
+                      "body": body,
+                      "assignees": [owner],
+                  },
+                  authenticated=True,
+              ))
+              print("Created issue:", result.get("html_url", ""))
+
+          def disable_workflow():
+              encoded = urllib.parse.quote(WORKFLOW_FILE, safe="")
+              url = (
+                  f"https://api.github.com/repos/{repository}/actions/"
+                  f"workflows/{encoded}/disable"
+              )
+              try:
+                  request(url, method="PUT", authenticated=True)
+                  print("Workflow disabled after notification.")
+              except Exception as exc:
+                  print(f"Warning: could not disable workflow: {exc}", file=sys.stderr)
+
+          if issue_already_exists():
+              print("Notification issue already exists; no duplicate will be created.")
+              disable_workflow()
+              raise SystemExit(0)
+
+          failures = []
+          for match_id, date, local_time in MATCHES:
+              match_url = BASE_URL.format(match_id)
+              try:
+                  page = request(match_url)
+              except Exception as exc:
+                  failures.append(f"{match_id}: {exc}")
+                  print(f"Failed to check match {match_id}: {exc}", file=sys.stderr)
+                  continue
+
+              teams = extract_teams(page)
+              print(f"Match {match_id}: {teams or ['TBD', 'TBD']}")
+              if any(is_china(team) for team in teams):
+                  create_issue(match_id, date, local_time, teams, match_url)
+                  disable_workflow()
+                  raise SystemExit(0)
+
+          if len(failures) == len(MATCHES):
+              raise RuntimeError("All official schedule pages failed: " + "; ".join(failures))
+
+          print("China's quarter-final slot is still listed as TBD.")
+          PY
